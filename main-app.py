@@ -28,15 +28,22 @@ site = client.sites.get_by_url(site_url).get().execute_query()
 # Access the default document library (e.g., "Documents" or "Shared Documents")
 # Access the root of the default document library
 document_library = site.drive.root
-subdirectory_path = os.getenv("SHAREPOINT_SUBDIRECTORY")
-subdirectory = document_library.get_by_path(
-    subdirectory_path).get().execute_query()
+current_subdirectory_path = os.getenv("SHAREPOINT_SUBDIRECTORY")
+current_subdirectory = document_library.get_by_path(
+    current_subdirectory_path).get().execute_query()
+move_subdirectory_path = os.getenv("SHAREPOINT_MOVE_SUBDIRECTORY")
+move_subdirectory = document_library.get_by_path(
+    move_subdirectory_path).get().execute_query()
 # get monday of this week
 today = time.localtime()
-monday = today.tm_mday - today.tm_wday
+this_monday = today.tm_mday - today.tm_wday
 # get the date of monday in YYYY-MM-DD format
-monday_date = time.strftime("%Y-%m-%d", time.localtime(
-    time.mktime((today.tm_year, today.tm_mon, monday, 0, 0, 0, 0, 0, 0))))
+this_monday_date = time.strftime("%Y-%m-%d", time.localtime(
+    time.mktime((today.tm_year, today.tm_mon, this_monday, 0, 0, 0, 0, 0, 0))))
+
+last_week_monday = this_monday - 7
+last_week_monday_date = time.strftime("%Y-%m-%d", time.localtime(
+    time.mktime((today.tm_year, today.tm_mon, last_week_monday, 0, 0, 0, 0, 0, 0))))
 
 # get current script path
 script_path = os.path.abspath(__file__)
@@ -46,17 +53,33 @@ csv_files = [os.path.join(LOCAL_UPLOAD_DIRECTORY, f) for f in os.listdir(
     LOCAL_UPLOAD_DIRECTORY) if f.endswith('.csv')]
 
 
+def move_all_files(source_directory, target_directory):
+    items = source_directory.children.get().execute_query()
+    for item in items:
+        if item.folder:
+            # If the item is a folder, create it in the target directory and move its contents
+            new_folder = target_directory.create_folder(
+                item.name).execute_query()
+            move_all_files(item, new_folder)
+            # Optionally, delete the original folder after moving
+            item.delete_object().execute_query()
+        else:
+            # If the item is a file, move it to the target directory
+            item.move(target_directory.web_url +
+                      '/' + item.name).execute_query()
+
+
 def check_directory_exists(monday):
     # look for a subdirectory with the name of the current week
     final_directory_name = f"Week {monday}"
     try:
-        final_directory = subdirectory.get_by_path(
+        final_directory = move_subdirectory.get_by_path(
             final_directory_name).get().execute_query()
     except Exception as e:
         print(f"Error checking for subdirectory '{final_directory_name}': {e}")
         if e.response.status_code == 404:
             # create the subdirectory
-            final_directory = subdirectory.create_folder(
+            final_directory = move_subdirectory.create_folder(
                 final_directory_name).execute_query()
             print(f"Subdirectory '{final_directory_name}' created.")
         else:
@@ -85,7 +108,17 @@ def throttled_upload(final_directory, file_path, file_name, speed_limit_kbps):
 
 
 def main():
-    final_directory = check_directory_exists(monday_date)
+    move_directory = check_directory_exists(last_week_monday_date)
+    if today.tm_wday == 0:  # If today is Monday
+        # move all files from current_subdirectory to move_directory
+        if move_directory:
+            move_all_files(current_subdirectory, move_directory)
+            print(
+                f"All files moved to the directory for the week of {last_week_monday_date}.")
+        else:
+            print("Move directory does not exist. Exiting.")
+            exit(1)
+    final_directory = current_subdirectory
     if not final_directory:
         exit(1)
 
