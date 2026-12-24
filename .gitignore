@@ -9,6 +9,11 @@ __pycache__/
 # anything that's a CSV
 *.csv
 
+# Sync state
+upload-state.json
+upload-state.json.tmp
+upload.lock
+
 # Distribution / packaging
 .Python
 build/
