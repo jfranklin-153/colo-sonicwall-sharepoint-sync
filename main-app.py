@@ -1,135 +1,158 @@
+"""
+Upload new SonicWall CSV logs to SharePoint, once each.
+
+Usage:
+    python main-app.py --dry-run    show what would be uploaded, change nothing
+    python main-app.py              upload files that are not in SharePoint yet
+
+Changes from the previous version:
+  * A file is skipped when it was already uploaded and has not changed. The old
+    version uploaded every CSV on every run, and SharePoint kept each copy as a
+    new version.
+  * The Monday move into "Week ..." folders is removed. It treated files as
+    folders, created empty folders named after the CSV files, and could delete
+    the originals. Logs now stay in SHAREPOINT_SUBDIRECTORY.
+  * Only one copy of this script can run at a time.
+
+The existing .env file works unchanged. Optional new settings:
+    UPLOAD_STATE_FILE      default: upload-state.json beside this script
+    MIN_FILE_AGE_SECONDS   default: 120 (skips files still being written)
+"""
+import argparse
+import fcntl
+import json
+import os
+import sys
+import time
+
 from dotenv import load_dotenv
 from office365.graph_client import GraphClient
-import os
-import time
-import math
-# load environment file
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(override=True)
 
-# app credentials
 SHAREPOINT_APPLICATION_ID = os.getenv("SHAREPOINT_APPLICATION_ID")
 SHAREPOINT_CLIENT_SECRET = os.getenv("SHAREPOINT_CLIENT_SECRET")
 SHAREPOINT_TENANT_ID = os.getenv("SHAREPOINT_TENANT_ID")
 SHAREPOINT_ROOT_URL = os.getenv("SHAREPOINT_ROOT_URL")
 SHAREPOINT_SITE_NAME = os.getenv("SHAREPOINT_SITE_NAME")
-
-UPLOAD_SPEED_LIMIT_KBPS = int(
-    os.getenv("UPLOAD_SPEED_LIMIT_KBPS", "100"))  # Default 100KB/s
-
-# set the site url
-site_url = f"{SHAREPOINT_ROOT_URL}/sites/{SHAREPOINT_SITE_NAME}"
-client = GraphClient(tenant=SHAREPOINT_TENANT_ID).with_client_secret(
-    SHAREPOINT_APPLICATION_ID, SHAREPOINT_CLIENT_SECRET
-)
-
-# Fetch the site by URL
-site = client.sites.get_by_url(site_url).get().execute_query()
-
-# Access the default document library (e.g., "Documents" or "Shared Documents")
-# Access the root of the default document library
-document_library = site.drive.root
-current_subdirectory_path = os.getenv("SHAREPOINT_SUBDIRECTORY")
-current_subdirectory = document_library.get_by_path(
-    current_subdirectory_path).get().execute_query()
-move_subdirectory_path = os.getenv("SHAREPOINT_MOVE_SUBDIRECTORY")
-move_subdirectory = document_library.get_by_path(
-    move_subdirectory_path).get().execute_query()
-# get monday of this week
-today = time.localtime()
-this_monday = today.tm_mday - today.tm_wday
-# get the date of monday in YYYY-MM-DD format
-this_monday_date = time.strftime("%Y-%m-%d", time.localtime(
-    time.mktime((today.tm_year, today.tm_mon, this_monday, 0, 0, 0, 0, 0, 0))))
-
-last_week_monday = this_monday - 7
-last_week_monday_date = time.strftime("%Y-%m-%d", time.localtime(
-    time.mktime((today.tm_year, today.tm_mon, last_week_monday, 0, 0, 0, 0, 0, 0))))
-
-# get current script path
-script_path = os.path.abspath(__file__)
-LOCAL_UPLOAD_DIRECTORY = os.getenv('LOCAL_UPLOAD_DIRECTORY')
-# get all file paths that end in .csv in the LOCAL_UPLOAD_DIRECTORY
-csv_files = [os.path.join(LOCAL_UPLOAD_DIRECTORY, f) for f in os.listdir(
-    LOCAL_UPLOAD_DIRECTORY) if f.endswith('.csv')]
+SHAREPOINT_SUBDIRECTORY = os.getenv("SHAREPOINT_SUBDIRECTORY")
+LOCAL_UPLOAD_DIRECTORY = os.getenv("LOCAL_UPLOAD_DIRECTORY")
+UPLOAD_SPEED_LIMIT_KBPS = int(os.getenv("UPLOAD_SPEED_LIMIT_KBPS", "100"))
+MIN_FILE_AGE_SECONDS = int(os.getenv("MIN_FILE_AGE_SECONDS", "120"))
+STATE_FILE = os.getenv(
+    "UPLOAD_STATE_FILE", os.path.join(SCRIPT_DIR, "upload-state.json"))
+LOCK_FILE = os.path.join(SCRIPT_DIR, "upload.lock")
 
 
-def move_all_files(source_directory, target_directory):
-    items = source_directory.children.get().execute_query()
-    for item in items:
-        if item.folder:
-            # If the item is a folder, create it in the target directory and move its contents
-            new_folder = target_directory.create_folder(
-                item.name).execute_query()
-            move_all_files(item, new_folder)
-            # Optionally, delete the original folder after moving
-            item.delete_object().execute_query()
-        else:
-            # If the item is a file, move it to the target directory
-            item.move(target_directory.web_url +
-                      '/' + item.name).execute_query()
-
-
-def check_directory_exists(monday):
-    # look for a subdirectory with the name of the current week
-    final_directory_name = f"Week {monday}"
+def load_state():
+    """Return {file name: [size, modified time]} for files already uploaded."""
     try:
-        final_directory = move_subdirectory.get_by_path(
-            final_directory_name).get().execute_query()
-    except Exception as e:
-        print(f"Error checking for subdirectory '{final_directory_name}': {e}")
-        if e.response.status_code == 404:
-            # create the subdirectory
-            final_directory = move_subdirectory.create_folder(
-                final_directory_name).execute_query()
-            print(f"Subdirectory '{final_directory_name}' created.")
-        else:
-            final_directory = None
-
-    return final_directory
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
 
 
-def throttled_upload(final_directory, file_path, file_name, speed_limit_kbps):
-    chunk_size = speed_limit_kbps * 1024  # bytes per second
-    with open(file_path, "rb") as f:
-        file_size = os.path.getsize(file_path)
-        total_chunks = math.ceil(file_size / chunk_size)
-        print(
-            f"Uploading '{file_name}' in {total_chunks} chunks at {speed_limit_kbps}KB/s...")
-        # Read and simulate upload in chunks
-        uploaded = 0
-        for chunk_num in range(total_chunks):
-            chunk = f.read(chunk_size)
-            time.sleep(1)  # Sleep 1 second per chunk
-            uploaded += len(chunk)
-            print(f"Read {uploaded}/{file_size} bytes...")
-        # After throttling, upload the file
-        f.seek(0)
-        final_directory.upload(file_name, f).execute_query()
+def save_state(state):
+    # Write then rename, so an interrupted run cannot leave a damaged file.
+    temp_file = STATE_FILE + ".tmp"
+    with open(temp_file, "w") as f:
+        json.dump(state, f)
+    os.replace(temp_file, STATE_FILE)
+
+
+def find_changed_files(state):
+    """Return [(name, path, fingerprint)] for files not recorded in state."""
+    changed = []
+    newest_allowed = time.time() - MIN_FILE_AGE_SECONDS
+    for name in sorted(os.listdir(LOCAL_UPLOAD_DIRECTORY)):
+        path = os.path.join(LOCAL_UPLOAD_DIRECTORY, name)
+        if not name.endswith(".csv") or not os.path.isfile(path):
+            continue
+        info = os.stat(path)
+        if info.st_mtime > newest_allowed:
+            continue  # may still be uploading from the firewall
+        fingerprint = [info.st_size, int(info.st_mtime)]
+        if state.get(name) != fingerprint:
+            changed.append((name, path, fingerprint))
+    return changed
+
+
+def connect_to_folder():
+    client = GraphClient(tenant=SHAREPOINT_TENANT_ID).with_client_secret(
+        SHAREPOINT_APPLICATION_ID, SHAREPOINT_CLIENT_SECRET)
+    site_url = "{}/sites/{}".format(SHAREPOINT_ROOT_URL, SHAREPOINT_SITE_NAME)
+    site = client.sites.get_by_url(site_url).get().execute_query()
+    return site.drive.root.get_by_path(
+        SHAREPOINT_SUBDIRECTORY).get().execute_query()
+
+
+def list_remote_sizes(folder):
+    """Return {file name: size} for every item in the folder, all pages."""
+    items = folder.children.get_all(page_size=200).execute_query()
+    return {item.name: item.properties.get("size") for item in items}
 
 
 def main():
-    move_directory = check_directory_exists(last_week_monday_date)
-    if today.tm_wday == 0:  # If today is Monday
-        # move all files from current_subdirectory to move_directory
-        if move_directory:
-            move_all_files(current_subdirectory, move_directory)
-            print(
-                f"All files moved to the directory for the week of {last_week_monday_date}.")
-        else:
-            print("Move directory does not exist. Exiting.")
-            exit(1)
-    final_directory = current_subdirectory
-    if not final_directory:
-        exit(1)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show what would be uploaded, change nothing")
+    dry_run = parser.parse_args().dry_run
 
-    for csv_file in csv_files:
-        file_path = os.path.join(LOCAL_UPLOAD_DIRECTORY, csv_file)
-        file_name = os.path.basename(file_path)
-        throttled_upload(final_directory, file_path,
-                         file_name, UPLOAD_SPEED_LIMIT_KBPS)
-        print(
-            f"File '{file_name}' uploaded successfully to the document library.")
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Another run is still in progress. Exiting.")
+        return 0
+
+    state = load_state()
+    changed = find_changed_files(state)
+    if not changed:
+        print("No new files.")
+        return 0
+
+    # If this listing fails, the script stops here and uploads nothing.
+    folder = connect_to_folder()
+    remote_sizes = list_remote_sizes(folder)
+    print("{} files in SharePoint, {} local files to check.".format(
+        len(remote_sizes), len(changed)))
+
+    to_upload = []
+    for name, path, fingerprint in changed:
+        if remote_sizes.get(name) == fingerprint[0]:
+            state[name] = fingerprint  # already there, so just record it
+        else:
+            to_upload.append((name, path, fingerprint))
+    print("{} already in SharePoint, {} to upload.".format(
+        len(changed) - len(to_upload), len(to_upload)))
+
+    if dry_run:
+        for name, _, fingerprint in to_upload:
+            print("Would upload {} ({} bytes)".format(name, fingerprint[0]))
+        return 0
+    save_state(state)
+
+    failed = 0
+    for name, path, fingerprint in to_upload:
+        try:
+            with open(path, "rb") as f:
+                folder.upload(name, f.read()).execute_query()
+        except Exception as e:
+            failed += 1
+            print("FAILED {}: {}".format(name, e))
+            continue
+        state[name] = fingerprint
+        save_state(state)
+        print("Uploaded {}".format(name))
+        # Pause so the average speed stays under the limit.
+        time.sleep(fingerprint[0] / (UPLOAD_SPEED_LIMIT_KBPS * 1024.0))
+
+    print("Done. {} uploaded, {} failed.".format(
+        len(to_upload) - failed, failed))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
